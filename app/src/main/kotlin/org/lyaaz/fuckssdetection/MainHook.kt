@@ -1,13 +1,16 @@
 package org.lyaaz.fuckssdetection
 
 import android.app.Application
-import android.content.Intent
+import android.content.ContentResolver
+import android.net.Uri
 import android.os.Binder
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
+import android.provider.MediaStore
 import android.util.Log
 import io.github.libxposed.api.XposedModule
-import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
+import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.io.File
 
@@ -21,49 +24,41 @@ class MainHook : XposedModule() {
         hookAndroidSystem(param.classLoader)
     }
 
-    override fun onPackageLoaded(param: PackageLoadedParam) {
+    override fun onPackageReady(param: PackageReadyParam) {
+        if (!param.isFirstPackage() || param.packageName == "android") return
         hookAppProcesses(param)
     }
 
     private fun hookAndroidSystem(classLoader: ClassLoader) {
-        runCatching {
-            val atmsClass = Class.forName(
-                "com.android.server.wm.ActivityTaskManagerService",
-                false, classLoader
-            )
-            val observerClass = Class.forName(
-                "android.app.IScreenCaptureObserver",
-                false, classLoader
-            )
-            val method = atmsClass.getDeclaredMethod(
-                "registerScreenCaptureObserver",
-                IBinder::class.java,
-                observerClass
-            )
-            val activityRecordClazz by lazy {
-                Class.forName("com.android.server.wm.ActivityRecord", false, classLoader)
-            }
-            val forTokenLockedMethod by lazy {
-                activityRecordClazz.getDeclaredMethod("forTokenLocked", IBinder::class.java)
-                    .apply { isAccessible = true }
-            }
-            val intentField by lazy {
-                activityRecordClazz.getDeclaredField("intent")
-                    .apply { isAccessible = true }
-            }
-            hook(method).intercept { chain ->
-                runCatching {
-                    val ar = forTokenLockedMethod.invoke(null, chain.args[0])
-                    val arIntent = intentField.get(ar) as Intent
-                    log(Log.INFO, TAG, "Prevent screenshot detection register from ${arIntent.component?.flattenToString()}")
-                }.onFailure {
-                    log(Log.INFO, TAG, "Prevent screenshot detection register but failed to retrieve component info.")
-                    log(Log.ERROR, TAG, "error", it)
+        // Screenshot observation is available from Android 14.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                val atmsClass = Class.forName(
+                    "com.android.server.wm.ActivityTaskManagerService",
+                    false, classLoader
+                )
+                val observerClass = Class.forName(
+                    "android.app.IScreenCaptureObserver",
+                    false, classLoader
+                )
+                val method = atmsClass.getDeclaredMethod(
+                    "registerScreenCaptureObserver",
+                    IBinder::class.java,
+                    observerClass
+                )
+                if (method.returnType != Void.TYPE) {
+                    log(Log.WARN, TAG, "Skipping unknown registerScreenCaptureObserver signature")
+                    return@runCatching
                 }
-                null
+                hook(method).intercept { _ ->
+                    // Do not resolve ActivityRecord outside ATMS's global lock merely for logging.
+                    log(Log.INFO, TAG, "Prevent screenshot detection register from uid: ${Binder.getCallingUid()}")
+                    null
+                }
+            }.onFailure {
+                val level = if (it is ClassNotFoundException || it is NoSuchMethodException) Log.WARN else Log.ERROR
+                log(level, TAG, "Could not hook registerScreenCaptureObserver", it)
             }
-        }.onFailure {
-            log(Log.ERROR, TAG, "Failed to hook registerScreenCaptureObserver", it)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -77,18 +72,23 @@ class MainHook : XposedModule() {
                     false, classLoader
                 )
                 val method = srccClass.getDeclaredMethod("register", callbackClass)
-                hook(method).intercept { chain ->
+                if (method.returnType != Boolean::class.javaPrimitiveType) {
+                    log(Log.WARN, TAG, "Skipping unknown ScreenRecordingCallbackController.register signature")
+                    return@runCatching
+                }
+                hook(method).intercept { _ ->
                     log(Log.INFO, TAG, "Prevent screen recording detection from uid: ${Binder.getCallingUid()}")
                     false
                 }
             }.onFailure {
-                log(Log.ERROR, TAG, "Failed to hook ScreenRecordingCallbackController.register", it)
+                val level = if (it is ClassNotFoundException || it is NoSuchMethodException) Log.WARN else Log.ERROR
+                log(level, TAG, "Could not hook ScreenRecordingCallbackController.register", it)
             }
         }
     }
 
-    private fun hookAppProcesses(param: PackageLoadedParam) {
-        val classLoader = param.defaultClassLoader
+    private fun hookAppProcesses(param: PackageReadyParam) {
+        val classLoader = param.classLoader
 
         // Hook FileObserver
         runCatching {
@@ -131,7 +131,7 @@ class MainHook : XposedModule() {
             log(Log.ERROR, TAG, "Failed to hook FileObserver in ${param.packageName}", it)
         }
 
-        // Hook ContentObserver
+        // Hook ContentObserver terminal dispatchChange(boolean, Collection<Uri>, int)
         runCatching {
             val contentObserverClass =
                 Class.forName("android.database.ContentObserver", false, classLoader)
@@ -139,73 +139,84 @@ class MainHook : XposedModule() {
                 Class.forName("android.app.ActivityThread")
                     .getDeclaredMethod("currentApplication")
             }
-            for (method in contentObserverClass.declaredMethods.filter { it.name == "dispatchChange" }) {
-                hook(method).intercept { chain ->
-                    var isMedia = false
-                    var targetUri: android.net.Uri? = null
-
-                    for (arg in chain.args) {
-                        if (arg is android.net.Uri) {
-                            if (arg.toString().lowercase().contains("media")) {
-                                isMedia = true
-                                targetUri = arg
-                                break
-                            }
-                        } else if (arg is Collection<*>) {
-                            for (item in arg) {
-                                if (item is android.net.Uri && item.toString().lowercase()
-                                        .contains("media")
-                                ) {
-                                    isMedia = true
-                                    targetUri = item
-                                    break
-                                }
-                            }
-                        }
-                        if (isMedia) break
-                    }
-
-                    if (!isMedia || targetUri == null) {
-                        chain.proceed()
-                        return@intercept null
-                    }
-
-                    val context = currentAppMethod.invoke(null) as? Application
-                    if (context == null) {
-                        chain.proceed()
-                        return@intercept null
-                    }
-
-                    var isScreenshot = false
-                    try {
-                        context.contentResolver.query(
-                            targetUri, arrayOf("_data"), null, null, null
-                        )?.use { cursor ->
-                            if (cursor.moveToFirst()) {
-                                val path = cursor.getString(0)
-                                if (path != null) {
-                                    val lowerPath = path.lowercase()
-                                    if (lowerPath.contains("screenshot") ||
-                                        lowerPath.contains("screenrecord") ||
-                                        lowerPath.contains("screen_record")
-                                    ) {
-                                        isScreenshot = true
-                                    }
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        log(Log.DEBUG, TAG, "ContentObserver query failed", e)
-                    }
-
-                    if (!isScreenshot) {
-                        chain.proceed()
-                    }
-                    null
+            val dispatchMethod = contentObserverClass.getDeclaredMethod(
+                "dispatchChange",
+                Boolean::class.javaPrimitiveType,
+                Collection::class.java,
+                Int::class.javaPrimitiveType
+            )
+            hook(dispatchMethod).intercept { chain ->
+                val uris = chain.getArg(1) as? Collection<*>
+                if (uris.isNullOrEmpty() || uris.none { it is Uri && isMediaUri(it) }) {
+                    chain.proceed()
+                    return@intercept null
                 }
+
+                val context = currentAppMethod.invoke(null) as? Application
+                if (context == null) {
+                    chain.proceed()
+                    return@intercept null
+                }
+
+                var filtered = false
+                val remaining = ArrayList<Any?>(uris.size)
+                for (item in uris) {
+                    if (item is Uri && isMediaUri(item) && isScreenshotUri(context, item)) {
+                        filtered = true
+                    } else {
+                        remaining.add(item)
+                    }
+                }
+
+                when {
+                    !filtered -> chain.proceed()
+                    remaining.isNotEmpty() -> {
+                        val newArgs = chain.args.toTypedArray()
+                        newArgs[1] = remaining
+                        chain.proceed(newArgs)
+                    }
+                }
+                null
             }
         }.onFailure {
             log(Log.ERROR, TAG, "Failed to hook ContentObserver in ${param.packageName}", it)
+        }
+    }
+
+    private fun isMediaUri(uri: Uri): Boolean =
+        uri.scheme == ContentResolver.SCHEME_CONTENT && uri.authority == MediaStore.AUTHORITY
+
+    private fun isScreenshotUri(context: Application, uri: Uri): Boolean {
+        val projection = arrayOf(MediaStore.MediaColumns.DATA)
+        val isSingleRow = uri.lastPathSegment?.toLongOrNull() != null
+        return try {
+            val cursor = if (isSingleRow) {
+                context.contentResolver.query(uri, projection, null, null, null)
+            } else {
+                val queryArgs = Bundle().apply {
+                    putStringArray(
+                        ContentResolver.QUERY_ARG_SORT_COLUMNS,
+                        arrayOf(MediaStore.MediaColumns.DATE_ADDED)
+                    )
+                    putInt(
+                        ContentResolver.QUERY_ARG_SORT_DIRECTION,
+                        ContentResolver.QUERY_SORT_DIRECTION_DESCENDING
+                    )
+                    putInt(ContentResolver.QUERY_ARG_LIMIT, 1)
+                }
+                context.contentResolver.query(uri, projection, queryArgs, null)
+            }
+            cursor?.use {
+                if (it.moveToFirst()) {
+                    val path = it.getString(0)
+                    path != null && isScreenshotPath(path)
+                } else {
+                    false
+                }
+            } ?: false
+        } catch (e: Exception) {
+            log(Log.DEBUG, TAG, "ContentObserver query failed", e)
+            false
         }
     }
 
