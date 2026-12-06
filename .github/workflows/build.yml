@@ -14,7 +14,7 @@ on:
 
 jobs:
   build:
-    uses: FuckAPK/workflows/.github/workflows/build.yml@v1
+    uses: FuckAPK/workflows/.github/workflows/build.yml@v2
     permissions:
       contents: write
     secrets: inherit
