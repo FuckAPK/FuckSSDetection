@@ -1,5 +1,6 @@
 package org.lyaaz.fuckssdetection
 
+import android.annotation.SuppressLint
 import android.app.Application
 import android.content.ContentResolver
 import android.net.Uri
@@ -175,6 +176,7 @@ class MainHook : XposedModule() {
         }
     }
 
+    @SuppressLint("BlockedPrivateApi")
     private fun hookAppProcesses(
         packageName: String,
         classLoader: ClassLoader,
