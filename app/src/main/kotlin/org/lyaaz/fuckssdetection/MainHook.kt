@@ -9,27 +9,96 @@ import android.os.Bundle
 import android.os.IBinder
 import android.provider.MediaStore
 import android.util.Log
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedInterface.HookHandle
+import io.github.libxposed.api.XposedInterface.Hooker
 import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
+import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
+import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.io.File
+import java.lang.reflect.Executable
 
 class MainHook : XposedModule() {
 
     companion object {
         private const val TAG = "FuckSSDetection"
+        private const val KEY_SYSTEM_SERVER_CLASS_LOADER = "systemServerClassLoader"
+        private const val KEY_HOOKED_APP_PACKAGE = "hookedAppPackage"
+        private const val KEY_HOOKED_APP_CLASS_LOADER = "hookedAppClassLoader"
+        private const val HOOK_ID_SCREEN_CAPTURE_OBSERVER = "register_screen_capture_observer"
+        private const val HOOK_ID_SCREEN_RECORDING_CALLBACK = "screen_recording_callback_register"
+        private const val HOOK_ID_FILE_OBSERVER_CTOR_PREFIX = "file_observer_ctor:"
+        private const val HOOK_ID_CONTENT_OBSERVER_DISPATCH = "content_observer_dispatch_change"
+    }
+
+    @Volatile
+    private var isSystemServer: Boolean = false
+
+    @Volatile
+    private var systemServerClassLoader: ClassLoader? = null
+
+    @Volatile
+    private var hookedAppPackageName: String? = null
+
+    @Volatile
+    private var hookedAppClassLoader: ClassLoader? = null
+
+    private val supportsHotReload: Boolean
+        get() = apiVersion >= XposedInterface.API_102
+
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        isSystemServer = param.isSystemServer
     }
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
-        hookAndroidSystem(param.classLoader)
+        if (!isSystemServer) return
+        systemServerClassLoader = param.classLoader
+        hookAndroidSystem(param.classLoader, registry = null)
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (!param.isFirstPackage() || param.packageName == "android") return
-        hookAppProcesses(param)
+        hookedAppPackageName = param.packageName
+        hookedAppClassLoader = param.classLoader
+        hookAppProcesses(param.packageName, param.classLoader, registry = null)
     }
 
-    private fun hookAndroidSystem(classLoader: ClassLoader) {
+    override fun onHotReloading(param: HotReloadingParam): Boolean {
+        if (!supportsHotReload) return false
+        val state = HashMap<String, Any?>(3)
+        state[KEY_SYSTEM_SERVER_CLASS_LOADER] = systemServerClassLoader
+        state[KEY_HOOKED_APP_PACKAGE] = hookedAppPackageName
+        state[KEY_HOOKED_APP_CLASS_LOADER] = hookedAppClassLoader
+        param.setSavedInstanceState(state)
+        log(Log.INFO, TAG, "Preparing hot reload (isSystemServer=$isSystemServer)")
+        return true
+    }
+
+    override fun onHotReloaded(param: HotReloadedParam) {
+        isSystemServer = param.isSystemServer
+        if (!supportsHotReload) return
+        val state = param.savedInstanceState as? Map<*, *>
+        systemServerClassLoader = state?.get(KEY_SYSTEM_SERVER_CLASS_LOADER) as? ClassLoader
+        hookedAppPackageName = state?.get(KEY_HOOKED_APP_PACKAGE) as? String
+        hookedAppClassLoader = state?.get(KEY_HOOKED_APP_CLASS_LOADER) as? ClassLoader
+
+        val registry = HotReloadRegistry(param.oldHookHandles)
+        val sysClassLoader = systemServerClassLoader
+        if (isSystemServer && sysClassLoader != null) {
+            hookAndroidSystem(sysClassLoader, registry)
+        }
+        val appPackage = hookedAppPackageName
+        val appClassLoader = hookedAppClassLoader
+        if (appPackage != null && appClassLoader != null) {
+            hookAppProcesses(appPackage, appClassLoader, registry)
+        }
+        registry.unhookRemaining(this)
+    }
+
+    private fun hookAndroidSystem(classLoader: ClassLoader, registry: HotReloadRegistry?) {
         // Screenshot observation is available from Android 14.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             runCatching {
@@ -50,7 +119,7 @@ class MainHook : XposedModule() {
                     log(Log.WARN, TAG, "Skipping unknown registerScreenCaptureObserver signature")
                     return@runCatching
                 }
-                hook(method).intercept { _ ->
+                installHook(HOOK_ID_SCREEN_CAPTURE_OBSERVER, method, registry) { _ ->
                     // Do not resolve ActivityRecord outside ATMS's global lock merely for logging.
                     log(Log.INFO, TAG, "Prevent screenshot detection register from uid: ${Binder.getCallingUid()}")
                     null
@@ -76,7 +145,7 @@ class MainHook : XposedModule() {
                     log(Log.WARN, TAG, "Skipping unknown ScreenRecordingCallbackController.register signature")
                     return@runCatching
                 }
-                hook(method).intercept { _ ->
+                installHook(HOOK_ID_SCREEN_RECORDING_CALLBACK, method, registry) { _ ->
                     log(Log.INFO, TAG, "Prevent screen recording detection from uid: ${Binder.getCallingUid()}")
                     false
                 }
@@ -87,14 +156,17 @@ class MainHook : XposedModule() {
         }
     }
 
-    private fun hookAppProcesses(param: PackageReadyParam) {
-        val classLoader = param.classLoader
-
+    private fun hookAppProcesses(
+        packageName: String,
+        classLoader: ClassLoader,
+        registry: HotReloadRegistry?
+    ) {
         // Hook FileObserver
         runCatching {
             val fileObserverClass = Class.forName("android.os.FileObserver", false, classLoader)
             for (constructor in fileObserverClass.declaredConstructors) {
-                hook(constructor).intercept { chain ->
+                val ctorId = "$HOOK_ID_FILE_OBSERVER_CTOR_PREFIX${constructor.parameterTypes.joinToString(",") { it.name }}"
+                installHook(ctorId, constructor, registry) { chain ->
                     if (chain.args.isNotEmpty()) {
                         val arg = chain.args[0]
                         val newArgs = chain.args.toTypedArray()
@@ -102,12 +174,12 @@ class MainHook : XposedModule() {
                             arg is String && isScreenshotPath(arg) -> {
                                 newArgs[0] = "/dev/null"
                                 chain.proceed(newArgs)
-                                return@intercept null
+                                return@installHook null
                             }
                             arg is File && isScreenshotPath(arg.absolutePath) -> {
                                 newArgs[0] = File("/dev/null")
                                 chain.proceed(newArgs)
-                                return@intercept null
+                                return@installHook null
                             }
                             arg is List<*> -> {
                                 val newPaths = arg.map { item ->
@@ -119,7 +191,7 @@ class MainHook : XposedModule() {
                                 }
                                 newArgs[0] = newPaths
                                 chain.proceed(newArgs)
-                                return@intercept null
+                                return@installHook null
                             }
                         }
                     }
@@ -128,7 +200,7 @@ class MainHook : XposedModule() {
                 }
             }
         }.onFailure {
-            log(Log.ERROR, TAG, "Failed to hook FileObserver in ${param.packageName}", it)
+            log(Log.ERROR, TAG, "Failed to hook FileObserver in $packageName", it)
         }
 
         // Hook ContentObserver terminal dispatchChange(boolean, Collection<Uri>, int)
@@ -145,17 +217,17 @@ class MainHook : XposedModule() {
                 Collection::class.java,
                 Int::class.javaPrimitiveType
             )
-            hook(dispatchMethod).intercept { chain ->
+            installHook(HOOK_ID_CONTENT_OBSERVER_DISPATCH, dispatchMethod, registry) { chain ->
                 val uris = chain.getArg(1) as? Collection<*>
                 if (uris.isNullOrEmpty() || uris.none { it is Uri && isMediaUri(it) }) {
                     chain.proceed()
-                    return@intercept null
+                    return@installHook null
                 }
 
                 val context = currentAppMethod.invoke(null) as? Application
                 if (context == null) {
                     chain.proceed()
-                    return@intercept null
+                    return@installHook null
                 }
 
                 var filtered = false
@@ -179,7 +251,68 @@ class MainHook : XposedModule() {
                 null
             }
         }.onFailure {
-            log(Log.ERROR, TAG, "Failed to hook ContentObserver in ${param.packageName}", it)
+            log(Log.ERROR, TAG, "Failed to hook ContentObserver in $packageName", it)
+        }
+    }
+
+    private fun installHook(
+        id: String,
+        executable: Executable,
+        registry: HotReloadRegistry?,
+        hooker: Hooker
+    ): HookHandle {
+        if (supportsHotReload && registry != null) {
+            val oldHandle = registry.find(id, executable)
+            if (oldHandle != null) {
+                val replaced = oldHandle.replaceHook(hooker)
+                registry.consume(id)
+                return replaced
+            }
+        }
+        val builder = hook(executable)
+        if (supportsHotReload) {
+            builder.setId(id)
+        }
+        return builder.intercept(hooker)
+    }
+
+    private class HotReloadRegistry(oldHandles: List<HookHandle>) {
+        private val remainingById = LinkedHashMap<String, HookHandle>()
+        private val remainingUnkeyed = ArrayList<HookHandle>()
+
+        init {
+            for (handle in oldHandles) {
+                val id = runCatching { handle.id }.getOrNull()
+                if (!id.isNullOrEmpty() && !remainingById.containsKey(id)) {
+                    remainingById[id] = handle
+                } else {
+                    remainingUnkeyed.add(handle)
+                }
+            }
+        }
+
+        fun find(id: String, executable: Executable): HookHandle? {
+            val existing = remainingById[id] ?: return null
+            return if (existing.executable == executable) existing else null
+        }
+
+        fun consume(id: String) {
+            remainingById.remove(id)
+        }
+
+        fun unhookRemaining(module: XposedModule) {
+            val stale = ArrayList<HookHandle>(remainingById.size + remainingUnkeyed.size)
+            stale.addAll(remainingById.values)
+            stale.addAll(remainingUnkeyed)
+            remainingById.clear()
+            remainingUnkeyed.clear()
+            for (handle in stale) {
+                runCatching {
+                    handle.unhook()
+                }.onFailure {
+                    module.log(Log.WARN, TAG, "Failed to unhook stale handle ${handle.executable}", it)
+                }
+            }
         }
     }
 
